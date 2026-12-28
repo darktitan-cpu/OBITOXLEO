@@ -3,6 +3,7 @@ import path from "path";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
@@ -25,7 +26,15 @@ import { Boom } from "@hapi/boom";
    companion_hello IQ over the already-encrypted socket and waits for
    WhatsApp's reply itself. Waiting for "open" here deadlocks (verified:
    20s timeout), while requesting on the QR update returned the code in
-   ~1s. A timed fallback covers servers that never emit a QR. */
+   ~1s. A timed fallback covers servers that never emit a QR.
+
+   Post-code link completion (Baileys pairing docs): sockets are created
+   with autoConnect:false + explicit connect() and the latest WhatsApp
+   version, using Browsers.ubuntu("Chrome"). When the phone accepts the
+   code WhatsApp closes with 515 restartRequired and Baileys reconnects
+   with the new credentials by itself. The old default autoConnect:true
+   destroyed the socket at that close, so the phone loaded forever then
+   failed with "something went wrong" even though the code was correct. */
 
 const CUSTOM_CODE = "OBITOLEO";
 const BOT_NAME_PLAIN = "OBITOXLEO";
@@ -48,14 +57,17 @@ interface BaileysLogger {
   warn(obj: unknown, msg?: string): void;
   error(obj: unknown, msg?: string): void;
 }
-const silentLogger: BaileysLogger = {
-  level: "silent",
-  child: () => silentLogger,
+// Warn/error level logger forwarded to console.log so Render/host logs show
+// WHY a socket closed (408 timeout, 515 restart, 401 loggedOut, ...).
+// A fully silent logger made post-code link failures invisible.
+const pairingLogger: BaileysLogger = {
+  level: "warn",
+  child: () => pairingLogger,
   trace: () => {},
   debug: () => {},
   info: () => {},
-  warn: () => {},
-  error: () => {},
+  warn: (...args: unknown[]) => console.log("[baileys]", ...args),
+  error: (...args: unknown[]) => console.log("[baileys]", ...args),
 };
 
 const activeSockets = new Map<string, PairingSocket>();
@@ -104,11 +116,26 @@ async function createSocket(sessionName: string): Promise<PairingSocket> {
   const dir = path.join(SESSIONS_DIR, sessionName);
   fs.mkdirSync(dir, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(dir);
+  // Latest WhatsApp Web version (Baileys docs pairing flow). Falls back to
+  // Baileys' built-in version if the fetch fails.
+  let latestVersion: Awaited<ReturnType<typeof fetchLatestBaileysVersion>>["version"] | undefined;
+  try {
+    latestVersion = (await fetchLatestBaileysVersion()).version;
+  } catch {
+    latestVersion = undefined;
+  }
+  // autoConnect:false + explicit connect() is the documented pairing flow:
+  // Baileys then manages reconnection itself — critically the 515
+  // restartRequired close WhatsApp sends right after the phone accepts the
+  // code. With the default autoConnect:true that socket is destroyed and
+  // the link never completes (phone loads, then "something went wrong").
   const sock = makeWASocket({
     auth: state,
+    ...(latestVersion ? { version: latestVersion } : {}),
+    autoConnect: false,
     printQRInTerminal: false,
-    browser: Browsers.macOS("Chrome"),
-    logger: silentLogger,
+    browser: Browsers.ubuntu("Chrome"),
+    logger: pairingLogger,
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
   });
@@ -144,7 +171,44 @@ async function createSocket(sessionName: string): Promise<PairingSocket> {
   });
   (sock as unknown as { __readyPromise?: Promise<string> }).__readyPromise = readyPromise;
 
+  // Log every post-code transition so host logs show the link completing
+  // (515 restart -> reconnect -> open with creds.account) or failing (408).
+  let linkLogged = false;
+  sock.ev.on("connection.update", (update) => {
+    if (update.connection === "open") {
+      const linked = isPaired(sessionName, sock);
+      console.log(`[PAIR] ${sessionName} connection open (linked=${linked})`);
+      if (linked && !linkLogged) {
+        linkLogged = true;
+        console.log(`[PAIR] ${sessionName} LINKED SUCCESS`);
+      }
+    }
+    if (update.connection === "close") {
+      const statusCode = (update.lastDisconnect?.error as Boom | undefined)?.output
+        ?.statusCode;
+      const reasonName =
+        statusCode !== undefined
+          ? (DisconnectReason as unknown as Record<number, string>)[statusCode] ?? ""
+          : "";
+      console.log(
+        `[PAIR] ${sessionName} connection closed (${statusCode ?? "?"} ${reasonName})`,
+      );
+    }
+  });
+
   sock.ev.on("creds.update", saveCreds);
+  // Fire connect() WITHOUT awaiting it: with autoConnect:false its promise
+  // only settles on connection "open" — which for pairing only happens
+  // AFTER the phone approves. Awaiting it here deadlocks before the code
+  // is ever requested (verified live). The QR/pair-device update above is
+  // the ready signal; failures surface via connection.update. Baileys then
+  // owns reconnection, including the 515 restartRequired close that
+  // WhatsApp sends the moment the phone accepts the code.
+  void sock.connect().catch((e: unknown) => {
+    console.log(
+      `[PAIR] ${sessionName} connect() error: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  });
   return sock;
 }
 
